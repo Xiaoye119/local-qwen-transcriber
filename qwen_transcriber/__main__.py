@@ -33,7 +33,7 @@ def main():
         command.add_argument('--context', default='', help='Topic and optional known spellings for the corrector')
         command.add_argument('--correction-port', type=int, default=8123)
         if name != 'correct':
-            command.add_argument('--model', choices=('qwen17', 'qwen06', 'fun-nano'), default='qwen17')
+            command.add_argument('--model', choices=('qwen17', 'whisper-turbo', 'qwen06', 'fun-nano'), default='qwen17')
             command.add_argument('--checkpoint', type=Path, help='Local weights directory')
             command.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
             command.add_argument('--chunk-seconds', type=int)
@@ -44,6 +44,7 @@ def main():
     commands['file'].add_argument('--audio-track', type=int, default=0)
     commands['web'].add_argument('--port', type=int, default=7860)
     commands['dictate'].add_argument('--key', type=int, choices=range(6, 13), default=8)
+    commands['dictate'].add_argument('--batch', action='store_true', help='Recognize only after releasing the hotkey')
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
     if args.command in ('file', 'correct'):
@@ -67,14 +68,25 @@ def main():
         parser.error('Dictation hotkeys are supported on Windows.')
     if args.chunk_seconds is not None and args.chunk_seconds < 1:
         parser.error('--chunk-seconds must be positive')
-    from .native import Transcriber, decode_audio
-
-    engine = Transcriber(args.model, args.checkpoint, args.device, args.chunk_seconds)
+    if args.model == 'whisper-turbo':
+        if args.chunk_seconds is not None:
+            parser.error('--chunk-seconds is for Qwen and Fun-ASR models')
+        try:
+            from .whisper import WhisperTranscriber
+            engine = WhisperTranscriber(args.checkpoint, args.device)
+        except ModuleNotFoundError:
+            parser.exit(1, 'Install Whisper dependencies with pip install -r requirements-whisper.txt\n')
+    else:
+        from .native import Transcriber
+        engine = Transcriber(args.model, args.checkpoint, args.device, args.chunk_seconds)
 
     def transcribe(path, track=0, context=args.context):
-        chunks = engine.transcribe(decode_audio(path, track))
+        from .media import decode_audio
+
+        samples = decode_audio(path, track)
+        chunks = engine.transcribe(samples)
         raw = '\n'.join(chunk['text'] for chunk in chunks)
-        report = {'model': args.model, 'audio_track': track, 'duration_seconds': chunks[-1]['end'],
+        report = {'model': args.model, 'audio_track': track, 'duration_seconds': len(samples) / 16000,
                   'chunks': chunks, 'raw_text': raw}
         if args.correct:
             report['correction'] = correct(raw, context, args.correction_port)
@@ -94,6 +106,11 @@ def main():
     else:
         from .dictation import run
 
+        streaming = args.model == 'whisper-turbo' and not args.batch
+        if streaming:
+            print('Preparing Whisper preview...', file=sys.stderr, flush=True)
+            engine.warm_up()
+
         def correct_text(text):
             if not args.correct:
                 return text
@@ -103,7 +120,7 @@ def main():
             return result['text']
 
         try:
-            run(engine, args.key, correct_text)
+            run(engine, args.key, correct_text, stream=streaming)
         except KeyboardInterrupt:
             pass
 

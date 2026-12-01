@@ -1,6 +1,6 @@
 # 本地 Qwen 转写
 
-输入 MP4、M4A、WAV 等文件，程序用 PyAV 解封装音轨，转成 16 kHz 单声道后交给 **Qwen3-ASR-1.7B**。可以用命令行、本地上传页，或在 Windows 按住快捷键说话。模型首次下载后，媒体和文本的推理都在本机完成。
+输入 MP4、M4A、WAV 等文件，程序用 PyAV 解封装音轨，转成 16 kHz 单声道后交给 **Qwen3-ASR-1.7B**。也可以切换到 **Whisper large-v3-turbo**，在 Windows 按住快捷键时看到实时听写预览。模型首次下载后，推理在本机完成。
 
 ## 安装
 
@@ -13,7 +13,11 @@ $py = ".\.venv\Scripts\python.exe"
 & $py -m pip install -r requirements.txt
 # 使用网页或 Windows 听写时安装
 & $py -m pip install -r requirements-ui.txt
+# 选择 Whisper Turbo 时安装
+& $py -m pip install -r requirements-whisper.txt
 ```
+
+只使用 Whisper Turbo 听写时，只需安装 `requirements-ui.txt` 和 `requirements-whisper.txt`。Windows GPU 版会查找 wheel 安装的 CUDA 12 DLL，也支持系统已有的 CUDA 12 运行库。CUDA 运行库要求见 [faster-whisper 安装说明](https://github.com/SYSTRAN/faster-whisper/blob/v1.2.1/README.md#gpu)。
 
 ## 文件转写和 Windows 听写
 
@@ -21,13 +25,16 @@ $py = ".\.venv\Scripts\python.exe"
 & $py -m qwen_transcriber file .\video.mp4 --out .\transcript.json
 & $py -m qwen_transcriber web
 & $py -m qwen_transcriber dictate
+& $py -m qwen_transcriber dictate --model whisper-turbo
 ```
 
-网页地址为 `http://127.0.0.1:7860`。上传一个音频或视频，点击提交即可查看全文。多音轨文件可在命令行通过 `--audio-track 1` 选择第二条音轨。JSON 包含原始文字及分块时间，时间字段表示输入音频区间。
+网页地址为 `http://127.0.0.1:7860`。上传一个音频或视频，点击提交即可查看全文。文件和网页模式也接受 `--model whisper-turbo`。多音轨文件可在命令行通过 `--audio-track 1` 选择第二条音轨。JSON 中千问的时间字段表示输入分块区间，Whisper 则输出模型估计的语音段时间。
 
-听写启动后，切换到要输入文字的应用，按住 **F8** 说话，松手后一次性识别并输入。处理期间切换窗口时，文字只显示在终端。可用 `--key 9` 改用 F9，所选功能键本身也会被当前应用收到。按 Ctrl+C 退出监听。
+听写启动后，切换到要输入文字的应用，按住 **F8** 说话。千问在松手后整段识别。Whisper Turbo 在按住时用最近 12 秒内的音频显示临时预览，松手后以完整录音生成最终文本并输入一次。可以加 `--batch` 让 Whisper 也走松手后识别。选用 `--correct` 时，纠错只应用于最终文本。
 
-默认从 Hugging Face 下载固定版本的权重。已有权重时传入 `--checkpoint .\models\qwen17`，直接使用本地目录。Windows 遇到 `os error 1455` 时，可以把已下载的单文件权重无损分片，再将分片目录传给 `--checkpoint`。先为原模型保留完整的配置与 tokenizer 文件。
+显示浮窗时，原应用继续保持输入焦点。缺少 Tk 时，预览显示在终端。提交时如果焦点已切到另一个窗口，最终文字只显示在终端。可用 `--key 9` 改用 F9，所选功能键本身也会被当前应用收到。按 Ctrl+C 退出监听。
+
+首次运行时会从 Hugging Face 下载所选模型，之后复用本地缓存。已有权重时可用 `--checkpoint` 指向本地目录，Whisper 使用含 `model.bin` 的 CTranslate2 模型目录。Windows 加载千问遇到 `os error 1455` 时，可以把已下载的单文件权重无损分片，再将分片目录传给 `--checkpoint`。先为原模型保留完整的配置与 tokenizer 文件。
 
 ```powershell
 $weight = ".\models\qwen17\model.safetensors"
@@ -35,6 +42,8 @@ $sha = (Get-FileHash -Algorithm SHA256 $weight).Hash.ToLowerInvariant()
 & $py experiments/shard_safetensors_local.py .\models\qwen17 .\models\qwen17-sharded --source-sha256 $sha
 & $py -m qwen_transcriber file .\video.mp4 --checkpoint .\models\qwen17-sharded
 ```
+
+这里的 Whisper 实时预览通过定期重跑最近一段音频实现，文字会随新音频更新。千问 1.7B 另有官方 vLLM 流式推理后端。全双工语音对话允许助手在听你说话的同时开口和被打断，适用于会说话的助手。当前听写的交互是说话、看文字、松手提交。[Whisper 实时封装参考](https://github.com/ufal/whisper_streaming) · [千问官方流式示例](https://github.com/QwenLM/Qwen3-ASR/blob/main/examples/example_qwen3_asr_vllm_streaming.py) · [Moshi 全双工语音论文](https://kyutai.org/assets/pdfs/Moshi.pdf)
 
 ## 可选的场景纠错
 
