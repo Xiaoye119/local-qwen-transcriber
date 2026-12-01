@@ -29,6 +29,8 @@ Windows 桌面窗口使用 Python 自带的 Tkinter，可从项目目录启动�
 
 在「键盘听写」里选模型和快捷键，点「启动听写」。「文件转写」支持选择音视频、复制文字和保存 TXT。勾选「启用本地纠错」后可填写场景和术语。独立安装时可按下文启动本机纠错服务。若已有包含模型和独立 Python 环境的本机运行目录，可用 `--runtime` 指定，窗口会启动其中已配置的 vLLM 和纠错服务。
 
+点击「预加载」可以提前加载千问 vLLM 和本地纠错模型。停止听写或关闭窗口后，这两个服务会留在后台，重新打开窗口时可继续使用。点「卸载模型」可释放资源。因为其他 GPU 模型也需要显存，切换到 Whisper 或千问整段转写会先卸载常驻的 vLLM；运行在 CPU 上的纠错模型可以继续待命。
+
 ```powershell
 & $py -m qwen_transcriber file .\video.mp4 --out .\transcript.json
 & $py -m qwen_transcriber web

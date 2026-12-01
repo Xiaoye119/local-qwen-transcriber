@@ -1,5 +1,7 @@
 """Tkinter desktop interface for Windows dictation and file transcription."""
 import argparse
+import ctypes
+from ctypes import wintypes
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
@@ -84,6 +86,7 @@ class DesktopApp:
         self.failed = False
         self.raw = ''
         self.result = ''
+        self.models = {}
 
         root.title('本地语音转写')
         root.geometry('920x610')
@@ -114,6 +117,8 @@ class DesktopApp:
         self.tabs.bind('<<NotebookTabChanged>>', self.mode_changed)
 
         available = DesktopRuntime(runtime, self.events)
+        self.models = available.resident.active()
+        self.can_preload = available.has_vllm
         models = tuple(name for name, code in MODELS.items() if code != 'vllm' or available.has_vllm)
         self.model = tk.StringVar(value=models[0])
         self.key = tk.StringVar(value='F8')
@@ -122,6 +127,7 @@ class DesktopApp:
         self.correct = tk.BooleanVar(value=False)
         self.context = tk.StringVar()
         self.status = tk.StringVar(value='尚未启动')
+        self.resident_status = tk.StringVar()
         self.show_raw = tk.BooleanVar(value=False)
         self.hint = tk.StringVar()
 
@@ -203,6 +209,18 @@ class DesktopApp:
         self.start_button.pack(side='left', fill='x', expand=True)
         self.stop_button = ttk.Button(actions, text='停止', command=self.stop, state='disabled')
         self.stop_button.pack(side='right', padx=(8, 0))
+        model_controls = ttk.Frame(header, style='Page.TFrame')
+        model_controls.pack(side='right')
+        self.unload_button = ttk.Button(model_controls, text='卸载模型',
+                                        command=lambda: self.run_job(Job('vllm', action='unload')))
+        self.unload_button.pack(side='right')
+        self.preload_button = ttk.Button(model_controls, text='预加载',
+                                         command=lambda: self.run_job(Job('vllm', correction=available.has_corrector,
+                                                                          action='preload')))
+        self.preload_button.pack(side='right', padx=(8, 8))
+        ttk.Label(model_controls, textvariable=self.resident_status, background=BACKGROUND,
+                  style='Hint.TLabel').pack(side='right')
+        self.update_resident(self.models)
         self.mode_changed()
         self.update_context()
         root.after(80, self.poll)
@@ -212,8 +230,12 @@ class DesktopApp:
         return self.tabs.select() == str(self.file_tab)
 
     def mode_changed(self, event=None):
-        self.hint.set('启动千问 vLLM 实测约 80 秒。' if MODELS[self.model.get()] == 'vllm'
-                      else '启动后切到要打字的窗口，按住快捷键说话。')
+        if MODELS[self.model.get()] == 'vllm':
+            hint = ('千问已加载，可直接启动听写。' if self.models.get('vllm', {}).get('ready')
+                    else '首次加载后，千问会保留在后台。')
+        else:
+            hint = '启动后切到要打字的窗口，按住快捷键说话。'
+        self.hint.set(hint)
         self.start_button.configure(text='开始转写' if self.file_mode else '启动听写')
         if self.file_mode:
             self.badge.pack_forget()
@@ -238,6 +260,20 @@ class DesktopApp:
             control.configure(state='disabled' if active else 'normal')
         self.stop_button.configure(state='normal' if active else 'disabled')
         self.update_context()
+        self.update_resident_buttons()
+
+    def update_resident_buttons(self):
+        idle = self.active is None
+        self.preload_button.configure(state='normal' if idle and self.can_preload else 'disabled')
+        self.unload_button.configure(state='normal' if idle and self.models else 'disabled')
+
+    def update_resident(self, models):
+        self.models = models
+        labels = [('千问', 'vllm'), ('纠错', 'corrector')]
+        detail = [f"{label}{'待命' if models[name]['ready'] else '加载中'}"
+                  for label, name in labels if name in models]
+        self.resident_status.set(' · '.join(detail) if detail else '模型未加载')
+        self.update_resident_buttons()
 
     def start(self):
         if self.active is not None:
@@ -248,6 +284,11 @@ class DesktopApp:
             return
         model = FILE_MODELS[self.file_model.get()] if source else MODELS[self.model.get()]
         job = Job(model, int(self.key.get()[1:]), self.correct.get(), self.context.get().strip(), source)
+        self.run_job(job)
+
+    def run_job(self, job):
+        if self.active is not None:
+            return
         self.active = DesktopRuntime(self.runtime_path, self.events)
         self.failed = False
         self.busy(True)
@@ -311,6 +352,9 @@ class DesktopApp:
             event = message['event']
             if event in ('status', 'error', 'warning'):
                 self.status.set(message['text'])
+            elif event == 'resident':
+                self.update_resident(message['models'])
+                self.mode_changed()
             elif event == 'ready':
                 self.status.set(f"听写已就绪 · 按住 F{message['key']} 说话")
             elif event == 'recording':
@@ -335,8 +379,10 @@ class DesktopApp:
                     self.root.destroy()
                     return
                 self.busy(False)
+                self.update_resident(message['models'])
+                self.mode_changed()
                 if message['cancelled']:
-                    self.status.set('已停止')
+                    self.status.set('已停止 · 模型留在后台' if self.models else '已停止')
                 elif not self.failed and self.status.get().startswith('正在'):
                     self.status.set('已结束')
         self.root.after(80, self.poll)
@@ -346,13 +392,35 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--runtime', type=Path, help='Installed local model and Python runtime directory')
     args = parser.parse_args()
-    root = tk.Tk()
-    if args.runtime is not None and not args.runtime.is_dir():
-        messagebox.showerror('找不到运行环境', str(args.runtime), parent=root)
-        root.destroy()
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    mutex = kernel.CreateMutexW(None, False, 'Local\\LocalQwenTranscriberDesktop')
+    if not mutex:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error() == 183:
+        kernel.CloseHandle(mutex)
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+        user32.FindWindowW.restype = wintypes.HWND
+        window = user32.FindWindowW(None, '本地语音转写')
+        if window:
+            user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+            user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+            user32.ShowWindow(window, 9)
+            user32.SetForegroundWindow(window)
         return
-    DesktopApp(root, args.runtime.resolve() if args.runtime else None)
-    root.mainloop()
+    try:
+        root = tk.Tk()
+        if args.runtime is not None and not args.runtime.is_dir():
+            messagebox.showerror('找不到运行环境', str(args.runtime), parent=root)
+            root.destroy()
+            return
+        DesktopApp(root, args.runtime.resolve() if args.runtime else None)
+        root.mainloop()
+    finally:
+        kernel.CloseHandle(mutex)
 
 
 if __name__ == '__main__':

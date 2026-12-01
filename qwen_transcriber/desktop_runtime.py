@@ -13,6 +13,8 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import time
 
+from .resident import ResidentModels, process_creation
+
 
 @dataclass(frozen=True)
 class Job:
@@ -21,6 +23,7 @@ class Job:
     correction: bool = False
     context: str = ''
     source: Path | None = None
+    action: str = 'use'
 
 
 class DesktopRuntime:
@@ -30,6 +33,7 @@ class DesktopRuntime:
         self.cancel = Event()
         self.children = []
         self.repo = Path(__file__).resolve().parents[1]
+        self.resident = ResidentModels(runtime)
 
     @property
     def has_vllm(self):
@@ -70,21 +74,31 @@ class DesktopRuntime:
         finally:
             connection.close()
 
-    def service(self, command, port, seconds, label, log):
-        self.post('status', text=f'正在启动{label}…')
-        with log.open('w', encoding='utf-8') as output:
-            process = self.launch(command, output)
-        started = time.monotonic()
+    def service(self, name, command, port, seconds, label, log):
+        if self.cancel.is_set():
+            return None
+        item = self.resident.active().get(name)
+        if item is None:
+            self.post('status', text=f'正在启动{label}…')
+            with log.open('w', encoding='utf-8') as output:
+                process = self.launch(command, output)
+            item = self.resident.add(name, process.pid, port)
+            self.children.remove(process)
+        port = item['port']
         while not self.cancel.is_set():
-            if process.poll() is not None:
+            if process_creation(item['pid']) != item['creation']:
                 raise RuntimeError(f'{label}启动失败。日志在 {log}')
             if self.healthy(port):
-                return
-            elapsed = int(time.monotonic() - started)
+                self.resident.mark_ready(name)
+                self.post('resident', models=self.resident.active())
+                return port
+            elapsed = int(time.monotonic() - item['started'])
             if elapsed >= seconds:
+                self.resident.stop(name)
                 raise RuntimeError(f'{label}启动超时。日志在 {log}')
             self.post('status', text=f'正在启动{label}… 已等待 {elapsed} 秒')
             self.cancel.wait(1)
+        return None
 
     def run(self, job):
         try:
@@ -95,7 +109,7 @@ class DesktopRuntime:
         finally:
             for process in reversed(self.children):
                 self.stop_process(process)
-            self.post('done', cancelled=self.cancel.is_set())
+            self.post('done', cancelled=self.cancel.is_set(), models=self.resident.active())
 
     @staticmethod
     def stop_process(process):
@@ -110,8 +124,13 @@ class DesktopRuntime:
                 process.wait()
 
     def execute(self, job):
-        # The desktop owns the servers it starts and never stops another listening app.
-        if self.runtime is not None and self.healthy(18817):
+        if job.action == 'unload':
+            for name in ('vllm', 'corrector'):
+                self.resident.stop(name)
+            self.post('status', text='模型已卸载')
+            return
+        active = self.resident.active()
+        if self.runtime is not None and 'vllm' not in active and self.healthy(18817):
             raise RuntimeError('旧的千问听写窗口仍在运行。请先关闭它，再从这里启动。')
         model = 'qwen17' if job.model == 'vllm' else job.model
         command = [self.python(job.model), '-X', 'utf8', '-m', 'qwen_transcriber',
@@ -127,11 +146,17 @@ class DesktopRuntime:
         if job.model == 'vllm':
             if not self.has_vllm:
                 raise RuntimeError('当前环境缺少 Windows vLLM。可以选择整段听写或 Whisper。')
-            self.service([self.python('whisper-turbo'), '-X', 'utf8',
-                          self.runtime / 'vllm-windows-runtime/probe-server.py'],
-                         18817, 300, '千问 vLLM', logs / 'vllm.log')
-            command.extend(['--vllm-port', '18817'])
+            port = self.service('vllm', [self.python('whisper-turbo'), '-X', 'utf8',
+                                        self.runtime / 'vllm-windows-runtime/probe-server.py'],
+                                18817, 300, '千问 vLLM', logs / 'vllm.log')
+            if port is None:
+                return
+            command.extend(['--vllm-port', str(port)])
         elif self.runtime is not None:
+            if 'vllm' in active:
+                self.post('status', text='正在为所选模型腾出显存…')
+                self.resident.stop('vllm')
+                self.post('resident', models=self.resident.active())
             name = {'qwen17': 'Qwen3-ASR-1.7B-hf-sharded',
                     'whisper-turbo': 'faster-whisper-large-v3-turbo'}[model]
             checkpoint = self.runtime / 'models' / name
@@ -146,17 +171,23 @@ class DesktopRuntime:
                     address.bind(('127.0.0.1', 0))
                     port = address.getsockname()[1]
                 path = self.runtime / 'correction-runtime'
-                self.service([path / 'llama/llama-server.exe', '-m', path / 'qwen3.5-2b-q4.gguf',
-                              '-c', '2048', '-np', '1', '-b', '128', '-ub', '128', '-ngl', '0',
-                              '-t', '6', '--host', '127.0.0.1', '--port', str(port),
-                              '--reasoning', 'off', '--no-repack'],
-                             port, 35, '本地纠错模型', logs / 'corrector.log')
+                port = self.service('corrector',
+                                    [path / 'llama/llama-server.exe', '-m', path / 'qwen3.5-2b-q4.gguf',
+                                     '-c', '2048', '-np', '1', '-b', '128', '-ub', '128', '-ngl', '0',
+                                     '-t', '6', '--host', '127.0.0.1', '--port', str(port),
+                                     '--reasoning', 'off', '--no-repack'],
+                                    port, 35, '本地纠错模型', logs / 'corrector.log')
+                if port is None:
+                    return
             else:
                 port = 8123
                 if not self.healthy(port):
                     raise RuntimeError('本地纠错服务尚未启动。请按 README 配置，或取消勾选纠错。')
             command.extend(['--correct', f'--context={job.context}', '--correction-port', str(port)])
         if self.cancel.is_set():
+            return
+        if job.action == 'preload':
+            self.post('status', text='模型已预加载，可以开始听写')
             return
 
         self.post('status', text='正在加载转写模型…' if job.model != 'vllm' else '正在启动听写…')
