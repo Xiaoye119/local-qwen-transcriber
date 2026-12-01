@@ -47,6 +47,8 @@ def main():
     commands['dictate'].add_argument('--batch', action='store_true', help='Recognize only after releasing the hotkey')
     commands['dictate'].add_argument('--vllm-port', type=int, help='Use a local Qwen3-ASR realtime vLLM service')
     commands['dictate'].add_argument('--json-events', action='store_true', help=argparse.SUPPRESS)
+    for name in ('dictate', 'file'):
+        commands[name].add_argument('--asr-port', type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
     if args.command in ('file', 'correct'):
@@ -71,6 +73,7 @@ def main():
     if args.chunk_seconds is not None and args.chunk_seconds < 1:
         parser.error('--chunk-seconds must be positive')
     vllm_realtime = args.command == 'dictate' and args.vllm_port is not None
+    service_asr = getattr(args, 'asr_port', None)
     if vllm_realtime:
         if not 1 <= args.vllm_port <= 65535:
             parser.error('Invalid vLLM server port.')
@@ -82,6 +85,12 @@ def main():
             parser.exit(1, 'Install the local vLLM client dependency with pip install "websockets>=15,<17"\n')
 
         engine = VllmRealtime(args.vllm_port)
+    elif service_asr is not None:
+        if not 1 <= service_asr <= 65535 or args.model not in ('qwen17', 'whisper-turbo'):
+            parser.error('Invalid resident ASR configuration.')
+        from .asr_service import ResidentASR
+
+        engine = ResidentASR(service_asr, args.model)
     elif args.model == 'whisper-turbo':
         if args.chunk_seconds is not None:
             parser.error('--chunk-seconds is for Qwen and Fun-ASR models')
@@ -124,7 +133,7 @@ def main():
             print(json.dumps({'event': event, **details}, ensure_ascii=False), flush=True)
 
         streaming = args.model == 'whisper-turbo' and not args.batch
-        if streaming:
+        if streaming and service_asr is None:
             print('Preparing Whisper preview...', file=sys.stderr, flush=True)
             engine.warm_up()
 

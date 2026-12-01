@@ -27,9 +27,15 @@ Windows 桌面窗口使用 Python 自带的 Tkinter，可从项目目录启动�
 & .\.venv\Scripts\pythonw.exe -m qwen_transcriber.desktop
 ```
 
-在「键盘听写」里选模型和快捷键，点「启动听写」。「文件转写」支持选择音视频、复制文字和保存 TXT。勾选「启用本地纠错」后可填写场景和术语。独立安装时可按下文启动本机纠错服务。若已有包含模型和独立 Python 环境的本机运行目录，可用 `--runtime` 指定，窗口会启动其中已配置的 vLLM 和纠错服务。
+在「键盘听写」里选模型和快捷键，点「启动听写」。「文件转写」支持选择音视频、复制文字和保存 TXT。勾选「启用本地纠错」后可填写场景和术语。桌面端的预加载和纠错需要使用 `--runtime` 指定运行目录。
 
-点击「预加载」可以提前加载千问 vLLM 和本地纠错模型。停止听写或关闭窗口后，这两个服务会留在后台，重新打开窗口时可继续使用。点「卸载模型」可释放资源。因为其他 GPU 模型也需要显存，切换到 Whisper 或千问整段转写会先卸载常驻的 vLLM；运行在 CPU 上的纠错模型可以继续待命。
+点击「预加载」会把当前选中的转写模型加载到 GPU。勾选「启用本地纠错」时，也会把纠错模型加载到 GPU。同一个转写进程服务于文件转写和键盘听写，停止或关闭窗口后仍保留。要换用另一种转写模型，先点「卸载模型」释放显存，再选择新模型。
+
+例如运行目录为 `D:\asr-runtime`，将客户端 Python 环境建在 `.venv` 并安装 `requirements-ui.txt` 和 `requirements-whisper.txt`。将 Windows vLLM 安装在 `vllm-windows-runtime/.venv`，Windows CUDA 纠错程序及 DLL 放在 `correction-runtime/llama-cuda`，纠错权重保存为 `correction-runtime/qwen3.5-2b-q4.gguf`。从项目目录启动。
+
+```powershell
+& D:\asr-runtime\.venv\Scripts\python.exe -m qwen_transcriber.desktop --runtime D:\asr-runtime
+```
 
 ```powershell
 & $py -m qwen_transcriber file .\video.mp4 --out .\transcript.json
@@ -77,10 +83,10 @@ vllm serve Qwen/Qwen3-ASR-1.7B --host 127.0.0.1 --port 18817 --served-model-name
 
 ## 可选的场景纠错
 
-在 [ModelScope 下载 Qwen3.5-2B Q4_K_M GGUF](https://modelscope.cn/models/unsloth/Qwen3.5-2B-GGUF)，从 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 下载 Windows x64 CPU 版。在一个终端启动本地纠错服务。实测使用 b12892 和 CPU 推理。
+在 [ModelScope 下载 Qwen3.5-2B Q4_K_M GGUF](https://modelscope.cn/models/unsloth/Qwen3.5-2B-GGUF)，从 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases/tag/b12892) 下载 Windows x64 CUDA 版和对应的 CUDA DLL。在一个终端启动本地纠错服务。
 
 ```powershell
-.\llama-server.exe -m .\models\Qwen3.5-2B-Q4_K_M.gguf -c 2048 -np 1 -b 128 -ub 128 -ngl 0 -t 6 --host 127.0.0.1 --port 8123 --reasoning off --no-repack
+.\llama-server.exe -m .\models\Qwen3.5-2B-Q4_K_M.gguf -c 1536 -np 1 -b 128 -ub 128 --cache-ram 0 -ngl all --device CUDA0 --fit off --override-tensor token_embd.weight=CUDA0 -t 4 --host 127.0.0.1 --port 8123 --reasoning off --no-repack
 ```
 
 另开一个终端，激活同一 Python 环境或重新设置 `$py`。
@@ -93,7 +99,7 @@ vllm serve Qwen/Qwen3-ASR-1.7B --host 127.0.0.1 --port 18817 --served-model-name
 
 纠错模型只提出 `old` 和 `new`。程序在原文中定位唯一匹配，生成从 0 开始的 Unicode 字符区间 `[start, end)`，验证后从右向左替换。例子 `{"start":3,"end":7,"old":"声情并帽","new":"声情并茂"}`。JSON 同时保留原文、修订文本、已应用的编辑及被拒绝的提议。纠错默认关闭。长文按约 200 字一段校对，编辑位置统一指向完整原文。
 
-Windows 同时运行两个模型需要足够的可提交内存。本机联调使用了以下低内存设置，先启动网页完成一次转写，再启动纠错服务。
+Windows 同时运行两个模型需要足够的显存。8 GB 显卡可为 vLLM 指定较小的 KV 缓存，例如 `--kv-cache-memory-bytes 167772160`。
 
 ```powershell
 $env:CUBLAS_WORKSPACE_CONFIG = ':16:8'
@@ -101,6 +107,6 @@ $env:TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT = '64'
 & $py -m qwen_transcriber web --correct --chunk-seconds 30 --checkpoint .\models\qwen17-sharded
 ```
 
-内存仍不足时可以先转写，把原稿保存为 UTF-8 文本，转写进程退出后再启动纠错服务运行 `correct`。
+显存不足时可以先转写并保存原稿，卸载转写模型后再运行 `correct`。
 
 四模型转写与 2B 纠错实测见 [实验记录](experiments/README.md)。代码采用 MIT 许可，模型权重由各上游仓库提供并适用各自许可。

@@ -118,7 +118,7 @@ class DesktopApp:
 
         available = DesktopRuntime(runtime, self.events)
         self.models = available.resident.active()
-        self.can_preload = available.has_vllm
+        self.can_preload = runtime is not None
         models = tuple(name for name, code in MODELS.items() if code != 'vllm' or available.has_vllm)
         self.model = tk.StringVar(value=models[0])
         self.key = tk.StringVar(value='F8')
@@ -214,9 +214,7 @@ class DesktopApp:
         self.unload_button = ttk.Button(model_controls, text='卸载模型',
                                         command=lambda: self.run_job(Job('vllm', action='unload')))
         self.unload_button.pack(side='right')
-        self.preload_button = ttk.Button(model_controls, text='预加载',
-                                         command=lambda: self.run_job(Job('vllm', correction=available.has_corrector,
-                                                                          action='preload')))
+        self.preload_button = ttk.Button(model_controls, text='预加载', command=self.preload)
         self.preload_button.pack(side='right', padx=(8, 8))
         ttk.Label(model_controls, textvariable=self.resident_status, background=BACKGROUND,
                   style='Hint.TLabel').pack(side='right')
@@ -269,8 +267,8 @@ class DesktopApp:
 
     def update_resident(self, models):
         self.models = models
-        labels = [('千问', 'vllm'), ('纠错', 'corrector')]
-        detail = [f"{label}{'待命' if models[name]['ready'] else '加载中'}"
+        labels = [('千问', 'vllm'), ('Whisper', 'whisper'), ('纠错', 'corrector')]
+        detail = [f"{label}{' GPU 待命' if models[name]['ready'] else '加载中'}"
                   for label, name in labels if name in models]
         self.resident_status.set(' · '.join(detail) if detail else '模型未加载')
         self.update_resident_buttons()
@@ -282,9 +280,15 @@ class DesktopApp:
         if source is not None and not source.is_file():
             messagebox.showwarning('请选择文件', '请先选择要转写的音频或视频。', parent=self.root)
             return
-        model = FILE_MODELS[self.file_model.get()] if source else MODELS[self.model.get()]
-        job = Job(model, int(self.key.get()[1:]), self.correct.get(), self.context.get().strip(), source)
+        job = Job(self.selected_model(), int(self.key.get()[1:]), self.correct.get(),
+                  self.context.get().strip(), source)
         self.run_job(job)
+
+    def selected_model(self):
+        return FILE_MODELS[self.file_model.get()] if self.file_mode else MODELS[self.model.get()]
+
+    def preload(self):
+        self.run_job(Job(self.selected_model(), correction=self.correct.get(), action='preload'))
 
     def run_job(self, job):
         if self.active is not None:

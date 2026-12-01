@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 from queue import SimpleQueue
+import re
 import socket
 import subprocess
 import sys
@@ -25,6 +26,10 @@ class Job:
     source: Path | None = None
     action: str = 'use'
 
+    @property
+    def asr(self):
+        return 'whisper' if self.model == 'whisper-turbo' else 'vllm'
+
 
 class DesktopRuntime:
     def __init__(self, runtime, events):
@@ -37,25 +42,53 @@ class DesktopRuntime:
 
     @property
     def has_vllm(self):
-        return self.runtime is not None and (self.runtime / 'vllm-windows-runtime/probe-server.py').is_file()
+        return (self.runtime is not None
+                and (self.runtime / 'vllm-windows-runtime/.venv/Scripts/vllm.exe').is_file())
 
     @property
     def has_corrector(self):
         return self.runtime is not None and all((self.runtime / 'correction-runtime' / file).is_file()
-                                                for file in ('llama/llama-server.exe', 'qwen3.5-2b-q4.gguf'))
+                                                for file in ('llama-cuda/llama-server.exe', 'qwen3.5-2b-q4.gguf'))
+
+    def corrector_command(self, port):
+        path = self.runtime / 'correction-runtime'
+        return [path / 'llama-cuda/llama-server.exe', '-m', path / 'qwen3.5-2b-q4.gguf',
+                '-c', '1536', '-np', '1', '-b', '128', '-ub', '128',
+                '--cache-ram', '0', '-ngl', 'all',
+                '--device', 'CUDA0', '--fit', 'off', '--override-tensor', 'token_embd.weight=CUDA0',
+                '-t', '4', '--host', '127.0.0.1', '--port', str(port), '--reasoning', 'off', '--no-repack',
+                '-lv', '4']
+
+    def vllm_command(self, port):
+        executable = self.runtime / 'vllm-windows-runtime/.venv/Scripts/vllm.exe'
+        checkpoint = self.runtime / 'models/Qwen3-ASR-1.7B-vllm'
+        model = checkpoint if checkpoint.is_dir() else 'Qwen/Qwen3-ASR-1.7B'
+        return [executable, 'serve', model, '--host', '127.0.0.1', '--port', str(port),
+                '--served-model-name', 'qwen17',
+                '--hf-overrides', '{"architectures":["Qwen3ASRRealtimeGeneration"]}',
+                '--dtype', 'bfloat16', '--max-model-len', '1024', '--max-num-seqs', '1',
+                '--max-num-batched-tokens', '1024', '--gpu-memory-utilization', '0.66',
+                '--kv-cache-memory-bytes', '167772160', '--cpu-offload-gb', '0',
+                '--enforce-eager', '--attention-backend', 'TRITON_ATTN',
+                '--mm-encoder-attn-backend', 'TORCH_SDPA', '--skip-mm-profiling']
+
+    @staticmethod
+    def free_port():
+        with socket.socket() as address:
+            address.bind(('127.0.0.1', 0))
+            return address.getsockname()[1]
 
     def post(self, event, **details):
         self.events.put({'event': event, **details})
 
-    def python(self, model):
+    def python(self):
         if self.runtime is not None:
-            env = '.venv-transformers' if model == 'qwen17' else '.venv'
-            return self.runtime / env / 'Scripts/python.exe'
+            return self.runtime / '.venv/Scripts/python.exe'
         executable = Path(sys.executable)
         return executable.with_name('python.exe') if executable.name.lower() == 'pythonw.exe' else executable
 
-    def launch(self, command, output):
-        env = {**os.environ, 'PYTHONUTF8': '1', 'PYTHONUNBUFFERED': '1'}
+    def launch(self, command, output, *, environment=None):
+        env = {**os.environ, 'PYTHONUTF8': '1', 'PYTHONUNBUFFERED': '1', **(environment or {})}
         process = subprocess.Popen([str(arg) for arg in command], cwd=self.repo, env=env,
                                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                    creationflags=subprocess.CREATE_NO_WINDOW,
@@ -74,14 +107,14 @@ class DesktopRuntime:
         finally:
             connection.close()
 
-    def service(self, name, command, port, seconds, label, log):
+    def service(self, name, command, port, seconds, label, log, *, environment=None):
         if self.cancel.is_set():
             return None
         item = self.resident.active().get(name)
         if item is None:
             self.post('status', text=f'正在启动{label}…')
             with log.open('w', encoding='utf-8') as output:
-                process = self.launch(command, output)
+                process = self.launch(command, output, environment=environment)
             item = self.resident.add(name, process.pid, port)
             self.children.remove(process)
         port = item['port']
@@ -89,6 +122,12 @@ class DesktopRuntime:
             if process_creation(item['pid']) != item['creation']:
                 raise RuntimeError(f'{label}启动失败。日志在 {log}')
             if self.healthy(port):
+                if name == 'corrector':
+                    with log.open(encoding='utf-8', errors='replace') as output:
+                        startup = output.read(65536)
+                    layers = re.search(r'offloaded (\d+)/(\d+) layers to GPU', startup)
+                    if not layers or layers[1] != layers[2] or 'CUDA0 model buffer size' not in startup:
+                        raise RuntimeError('纠错模型未确认全部加载到 CUDA0。请卸载模型后重新加载。')
                 self.resident.mark_ready(name)
                 self.post('resident', models=self.resident.active())
                 return port
@@ -125,15 +164,19 @@ class DesktopRuntime:
 
     def execute(self, job):
         if job.action == 'unload':
-            for name in ('vllm', 'corrector'):
+            for name in ('vllm', 'whisper', 'corrector'):
                 self.resident.stop(name)
             self.post('status', text='模型已卸载')
             return
         active = self.resident.active()
+        if any(name != job.asr for name in active.keys() & {'vllm', 'whisper'}):
+            raise RuntimeError('已有另一个转写模型常驻显存。请先点「卸载模型」，再启动所选模型。')
         if self.runtime is not None and 'vllm' not in active and self.healthy(18817):
             raise RuntimeError('旧的千问听写窗口仍在运行。请先关闭它，再从这里启动。')
+        if job.correction and not self.has_corrector:
+            raise RuntimeError('未找到 CUDA 版纠错服务。请安装 GPU 运行库后再启用纠错。')
         model = 'qwen17' if job.model == 'vllm' else job.model
-        command = [self.python(job.model), '-X', 'utf8', '-m', 'qwen_transcriber',
+        command = [self.python(), '-X', 'utf8', '-m', 'qwen_transcriber',
                    'file' if job.source else 'dictate']
         if job.source:
             command.append(job.source)
@@ -143,54 +186,44 @@ class DesktopRuntime:
         logs = Path(os.getenv('LOCALAPPDATA', Path.home())) / 'LocalQwenTranscriber' / 'logs'
         logs.mkdir(parents=True, exist_ok=True)
 
-        if job.model == 'vllm':
+        if self.runtime is not None and job.asr == 'vllm':
             if not self.has_vllm:
-                raise RuntimeError('当前环境缺少 Windows vLLM。可以选择整段听写或 Whisper。')
-            port = self.service('vllm', [self.python('whisper-turbo'), '-X', 'utf8',
-                                        self.runtime / 'vllm-windows-runtime/probe-server.py'],
-                                18817, 300, '千问 vLLM', logs / 'vllm.log')
+                raise RuntimeError('当前环境缺少 Windows vLLM。可以选择 Whisper。')
+            port = self.service('vllm', self.vllm_command(18817), 18817, 300, '千问 vLLM', logs / 'vllm.log',
+                                environment={'VLLM_WORKER_MULTIPROC_METHOD': 'spawn',
+                                             'VLLM_USE_FLASHINFER_SAMPLER': '0', 'VLLM_NO_USAGE_STATS': '1'})
             if port is None:
                 return
-            command.extend(['--vllm-port', str(port)])
+            flag = '--vllm-port' if job.model == 'vllm' and job.source is None else '--asr-port'
+            command.extend([flag, str(port)])
         elif self.runtime is not None:
-            if 'vllm' in active:
-                self.post('status', text='正在为所选模型腾出显存…')
-                self.resident.stop('vllm')
-                self.post('resident', models=self.resident.active())
-            name = {'qwen17': 'Qwen3-ASR-1.7B-hf-sharded',
-                    'whisper-turbo': 'faster-whisper-large-v3-turbo'}[model]
-            checkpoint = self.runtime / 'models' / name
+            port = self.free_port()
+            launch = [self.python(), '-X', 'utf8', '-m',
+                      'qwen_transcriber.asr_service', '--port', str(port)]
+            checkpoint = self.runtime / 'models' / 'faster-whisper-large-v3-turbo'
             if checkpoint.is_dir():
-                command.extend(['--checkpoint', checkpoint])
+                launch.extend(['--checkpoint', checkpoint])
+            port = self.service('whisper', launch, port, 300, 'Whisper Turbo', logs / 'whisper.log')
+            if port is None:
+                return
+            command.extend(['--asr-port', str(port)])
         if self.cancel.is_set():
             return
 
         if job.correction:
-            if self.has_corrector:
-                with socket.socket() as address:
-                    address.bind(('127.0.0.1', 0))
-                    port = address.getsockname()[1]
-                path = self.runtime / 'correction-runtime'
-                port = self.service('corrector',
-                                    [path / 'llama/llama-server.exe', '-m', path / 'qwen3.5-2b-q4.gguf',
-                                     '-c', '2048', '-np', '1', '-b', '128', '-ub', '128', '-ngl', '0',
-                                     '-t', '6', '--host', '127.0.0.1', '--port', str(port),
-                                     '--reasoning', 'off', '--no-repack'],
-                                    port, 35, '本地纠错模型', logs / 'corrector.log')
-                if port is None:
-                    return
-            else:
-                port = 8123
-                if not self.healthy(port):
-                    raise RuntimeError('本地纠错服务尚未启动。请按 README 配置，或取消勾选纠错。')
+            port = self.free_port()
+            port = self.service('corrector', self.corrector_command(port),
+                                port, 60, 'GPU 纠错模型', logs / 'corrector.log')
+            if port is None:
+                return
             command.extend(['--correct', f'--context={job.context}', '--correction-port', str(port)])
         if self.cancel.is_set():
             return
         if job.action == 'preload':
-            self.post('status', text='模型已预加载，可以开始听写')
+            self.post('status', text='模型已预加载，可以转写文件或听写')
             return
 
-        self.post('status', text='正在加载转写模型…' if job.model != 'vllm' else '正在启动听写…')
+        self.post('status', text='正在转写文件…' if job.source else '正在启动听写…')
         with TemporaryDirectory(prefix='local-qwen-desktop-') as directory:
             report = Path(directory) / 'report.json'
             if job.source:
