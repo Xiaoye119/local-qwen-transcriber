@@ -1,0 +1,112 @@
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+from .correction import correct
+
+
+def write_report(path, report):
+    # Publish a complete JSON only after all file operations have succeeded.
+    path = path.resolve()
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                     delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            json.dump(report, stream, ensure_ascii=False, indent=2)
+            stream.write('\n')
+            stream.close()
+            os.replace(tmp, path)
+        finally:
+            stream.close()
+            tmp.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='python -m qwen_transcriber')
+    sub = parser.add_subparsers(dest='command', required=True)
+    commands = {}
+    for name in ('file', 'web', 'dictate', 'correct'):
+        command = commands[name] = sub.add_parser(name)
+        command.add_argument('--context', default='', help='Topic and optional known spellings for the corrector')
+        command.add_argument('--correction-port', type=int, default=8123)
+        if name != 'correct':
+            command.add_argument('--model', choices=('qwen17', 'qwen06', 'fun-nano'), default='qwen17')
+            command.add_argument('--checkpoint', type=Path, help='Local weights directory')
+            command.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
+            command.add_argument('--chunk-seconds', type=int)
+            command.add_argument('--correct', action='store_true', help='Use the optional local correction server')
+    for name in ('file', 'correct'):
+        commands[name].add_argument('input', type=Path)
+        commands[name].add_argument('--out', type=Path, help='Write a JSON report')
+    commands['file'].add_argument('--audio-track', type=int, default=0)
+    commands['web'].add_argument('--port', type=int, default=7860)
+    commands['dictate'].add_argument('--key', type=int, choices=range(6, 13), default=8)
+    args = parser.parse_args()
+    sys.stdout.reconfigure(encoding='utf-8')
+    if args.command in ('file', 'correct'):
+        if not args.input.is_file():
+            parser.error('Input must be an existing file.')
+        if args.out and (args.out.resolve() == args.input.resolve()
+                         or (args.out.exists() and args.out.samefile(args.input))):
+            parser.error('Output cannot overwrite the input file.')
+    if not 1 <= args.correction_port <= 65535:
+        parser.error('Invalid correction server port.')
+    if args.command == 'correct':
+        source = args.input.read_text(encoding='utf-8')
+        report = {'raw_text': source, 'correction': correct(source, args.context, args.correction_port)}
+        if args.out:
+            write_report(args.out, report)
+        print(report['correction']['text'])
+        if report['correction']['rejected']:
+            print('Some edits were rejected. See the JSON report for details.', file=sys.stderr)
+        return
+    if args.command == 'dictate' and sys.platform != 'win32':
+        parser.error('Dictation hotkeys are supported on Windows.')
+    if args.chunk_seconds is not None and args.chunk_seconds < 1:
+        parser.error('--chunk-seconds must be positive')
+    from .native import Transcriber, decode_audio
+
+    engine = Transcriber(args.model, args.checkpoint, args.device, args.chunk_seconds)
+
+    def transcribe(path, track=0, context=args.context):
+        chunks = engine.transcribe(decode_audio(path, track))
+        raw = '\n'.join(chunk['text'] for chunk in chunks)
+        report = {'model': args.model, 'audio_track': track, 'duration_seconds': chunks[-1]['end'],
+                  'chunks': chunks, 'raw_text': raw}
+        if args.correct:
+            report['correction'] = correct(raw, context, args.correction_port)
+        return report
+
+    if args.command == 'file':
+        report = transcribe(args.input, args.audio_track)
+        if args.out:
+            write_report(args.out, report)
+        print(report.get('correction', {}).get('text', report['raw_text']))
+        if report.get('correction', {}).get('rejected'):
+            print('Some edits were rejected. See the JSON report for details.', file=sys.stderr)
+    elif args.command == 'web':
+        from .web import serve
+
+        serve(transcribe, args.context, args.correct, args.port)
+    else:
+        from .dictation import run
+
+        def correct_text(text):
+            if not args.correct:
+                return text
+            result = correct(text, args.context, args.correction_port)
+            if result['rejected']:
+                print('Some correction proposals were rejected or unavailable.', file=sys.stderr)
+            return result['text']
+
+        try:
+            run(engine, args.key, correct_text)
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == '__main__':
+    main()
