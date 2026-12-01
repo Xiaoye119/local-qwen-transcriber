@@ -54,6 +54,14 @@ $sha = (Get-FileHash -Algorithm SHA256 $weight).Hash.ToLowerInvariant()
 
 纠错模型只提出 `old` 和 `new`。程序在原文中定位唯一匹配，生成从 0 开始的 Unicode 字符区间 `[start, end)`，验证后从右向左替换。例子 `{"start":3,"end":7,"old":"声情并帽","new":"声情并茂"}`。JSON 同时保留原文、修订文本、已应用的编辑及被拒绝的提议。纠错默认关闭。长文按约 200 字一段校对，编辑位置统一指向完整原文。
 
-Windows 同时运行两个模型需要足够的可提交内存。资源紧张时可以先转写，把终端输出保存为 UTF-8 文本，转写进程退出后再启动纠错服务运行 `correct`。
+Windows 同时运行两个模型需要足够的可提交内存。本机联调使用了以下低内存设置，先启动网页完成一次转写，再启动纠错服务。
+
+```powershell
+$env:CUBLAS_WORKSPACE_CONFIG = ':16:8'
+$env:TORCH_CUDNN_V8_API_LRU_CACHE_LIMIT = '64'
+& $py -m qwen_transcriber web --correct --chunk-seconds 30 --checkpoint .\models\qwen17-sharded
+```
+
+内存仍不足时可以先转写，把原稿保存为 UTF-8 文本，转写进程退出后再启动纠错服务运行 `correct`。
 
 四模型转写与 2B 纠错实测见 [实验记录](experiments/README.md)。代码采用 MIT 许可，模型权重由各上游仓库提供并适用各自许可。
