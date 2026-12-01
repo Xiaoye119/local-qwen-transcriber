@@ -43,7 +43,27 @@ $sha = (Get-FileHash -Algorithm SHA256 $weight).Hash.ToLowerInvariant()
 & $py -m qwen_transcriber file .\video.mp4 --checkpoint .\models\qwen17-sharded
 ```
 
-这里的 Whisper 实时预览通过定期重跑最近一段音频实现，文字会随新音频更新。千问 1.7B 另有官方 vLLM 流式推理后端。全双工语音对话允许助手在听你说话的同时开口和被打断，适用于会说话的助手。当前听写的交互是说话、看文字、松手提交。[Whisper 实时封装参考](https://github.com/ufal/whisper_streaming) · [千问官方流式示例](https://github.com/QwenLM/Qwen3-ASR/blob/main/examples/example_qwen3_asr_vllm_streaming.py) · [Moshi 全双工语音论文](https://kyutai.org/assets/pdfs/Moshi.pdf)
+这里的 Whisper 实时预览通过定期重跑最近一段音频实现，文字会随新音频更新。全双工语音对话允许助手在听你说话的同时开口和被打断，适用于会说话的助手。当前听写的交互是说话、看文字、松手提交。[Whisper 实时封装参考](https://github.com/ufal/whisper_streaming) · [Moshi 全双工语音论文](https://kyutai.org/assets/pdfs/Moshi.pdf)
+
+## Windows 原生 vLLM 千问听写
+
+千问 1.7B 也可以通过本机 vLLM 的 `/v1/realtime` WebSocket 听写。客户端在按住 F8 时持续发送音频，收到临时文字后更新浮窗，松手后提交最终稿。实测使用 [SystemPanic 的 Windows vLLM 0.32.0 构建](https://github.com/SystemPanic/vllm-windows/releases/tag/v0.32.0) 和原版 [Qwen3-ASR-1.7B 权重](https://huggingface.co/Qwen/Qwen3-ASR-1.7B)。这个构建以约 5 秒音频为一段，松手时会处理剩余音频。
+
+在独立 Python 环境中安装 Windows vLLM 和音频依赖，启动服务。以下是本机验证使用的单流、低显存配置。若同一台 Windows 机器上出现 Triton `ptxas` 的 `Missing .version directive` 错误，检查临时 PTX 文件是否在调用汇编器前已关闭。本机使用 Triton 3.8.0.post29，在隔离环境中加上关闭文件后通过了测试。
+
+```powershell
+$env:VLLM_WORKER_MULTIPROC_METHOD = 'spawn'
+$env:VLLM_USE_FLASHINFER_SAMPLER = '0'
+$arch = '{"architectures":["Qwen3ASRRealtimeGeneration"]}'
+vllm serve Qwen/Qwen3-ASR-1.7B --host 127.0.0.1 --port 18817 --served-model-name qwen17 --hf-overrides $arch --dtype bfloat16 --max-model-len 1024 --max-num-seqs 1 --max-num-batched-tokens 1024 --gpu-memory-utilization 0.66 --enforce-eager --attention-backend TRITON_ATTN --mm-encoder-attn-backend TORCH_SDPA --skip-mm-profiling
+```
+
+在听写客户端环境中安装 WebSocket 依赖，并切到项目目录启动听写。
+
+```powershell
+& $py -m pip install "websockets>=15,<17"
+& $py -m qwen_transcriber dictate --model qwen17 --vllm-port 18817
+```
 
 ## 可选的场景纠错
 

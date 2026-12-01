@@ -45,6 +45,7 @@ def main():
     commands['web'].add_argument('--port', type=int, default=7860)
     commands['dictate'].add_argument('--key', type=int, choices=range(6, 13), default=8)
     commands['dictate'].add_argument('--batch', action='store_true', help='Recognize only after releasing the hotkey')
+    commands['dictate'].add_argument('--vllm-port', type=int, help='Use a local Qwen3-ASR realtime vLLM service')
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
     if args.command in ('file', 'correct'):
@@ -68,7 +69,19 @@ def main():
         parser.error('Dictation hotkeys are supported on Windows.')
     if args.chunk_seconds is not None and args.chunk_seconds < 1:
         parser.error('--chunk-seconds must be positive')
-    if args.model == 'whisper-turbo':
+    vllm_realtime = args.command == 'dictate' and args.vllm_port is not None
+    if vllm_realtime:
+        if not 1 <= args.vllm_port <= 65535:
+            parser.error('Invalid vLLM server port.')
+        if args.model != 'qwen17' or args.batch or args.checkpoint or args.chunk_seconds is not None:
+            parser.error('--vllm-port uses the Qwen 1.7B server and its configured checkpoint.')
+        try:
+            from .vllm_realtime import VllmRealtime
+        except ImportError:
+            parser.exit(1, 'Install the local vLLM client dependency with pip install "websockets>=15,<17"\n')
+
+        engine = VllmRealtime(args.vllm_port)
+    elif args.model == 'whisper-turbo':
         if args.chunk_seconds is not None:
             parser.error('--chunk-seconds is for Qwen and Fun-ASR models')
         try:
@@ -120,7 +133,7 @@ def main():
             return result['text']
 
         try:
-            run(engine, args.key, correct_text, stream=streaming)
+            run(engine, args.key, correct_text, stream=streaming or vllm_realtime, vllm_realtime=vllm_realtime)
         except KeyboardInterrupt:
             pass
 

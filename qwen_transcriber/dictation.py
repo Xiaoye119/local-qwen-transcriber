@@ -65,7 +65,7 @@ def record(engine, pressed, preview, stream):
     return np.concatenate(frames) if frames else np.empty(0, dtype=np.float32)
 
 
-def run(engine, key, correct_text, *, stream=False):
+def run(engine, key, correct_text, *, stream=False, vllm_realtime=False):
     from pynput.keyboard import Controller
 
     user32 = ctypes.windll.user32
@@ -101,16 +101,20 @@ def run(engine, key, correct_text, *, stream=False):
             try:
                 if preview:
                     preview.show('正在听写…')
-                samples = record(engine, pressed, preview, stream)
-                if len(samples) >= 2400:
-                    text = '\n'.join(item['text'] for item in engine.transcribe(samples)).strip()
-                    text = correct_text(text) if text else ''
-                    if text:
-                        if target and user32.GetForegroundWindow() == target and not pressed():
-                            keyboard.type(text.replace('\r', ' ').replace('\n', ' '))
-                        else:
-                            print('Foreground changed or hotkey is held. Transcript:', flush=True)
-                        print(text, flush=True)
+                if vllm_realtime:
+                    text = engine.record(pressed, preview)
+                else:
+                    samples = record(engine, pressed, preview, stream)
+                    text = ('\n'.join(item['text'] for item in engine.transcribe(samples)).strip()
+                            if len(samples) >= 2400 else '')
+                if text:
+                    text = correct_text(text)
+                if text:
+                    if target and user32.GetForegroundWindow() == target and not pressed():
+                        keyboard.type(text.replace('\r', ' ').replace('\n', ' '))
+                    else:
+                        print('Foreground changed or hotkey is held. Transcript:', flush=True)
+                    print(text, flush=True)
             except (ValueError, RuntimeError, OSError) as error:
                 print(f'Dictation failed: {error}', flush=True)
             while pressed():
