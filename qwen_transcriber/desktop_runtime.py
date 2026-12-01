@@ -25,6 +25,7 @@ class Job:
     context: str = ''
     source: Path | None = None
     action: str = 'use'
+    sources: tuple[Path, ...] = ()
 
     @property
     def asr(self):
@@ -175,12 +176,11 @@ class DesktopRuntime:
             raise RuntimeError('旧的千问听写窗口仍在运行。请先关闭它，再从这里启动。')
         if job.correction and not self.has_corrector:
             raise RuntimeError('未找到 CUDA 版纠错服务。请安装 GPU 运行库后再启用纠错。')
+        sources = job.sources or ((job.source,) if job.source is not None else ())
         model = 'qwen17' if job.model == 'vllm' else job.model
         command = [self.python(), '-X', 'utf8', '-m', 'qwen_transcriber',
-                   'file' if job.source else 'dictate']
-        if job.source:
-            command.append(job.source)
-        else:
+                   'file' if sources else 'dictate']
+        if not sources:
             command.extend(['--key', str(job.key), '--json-events'])
         command.extend(['--model', model])
         logs = Path(os.getenv('LOCALAPPDATA', Path.home())) / 'LocalQwenTranscriber' / 'logs'
@@ -194,7 +194,7 @@ class DesktopRuntime:
                                              'VLLM_USE_FLASHINFER_SAMPLER': '0', 'VLLM_NO_USAGE_STATS': '1'})
             if port is None:
                 return
-            flag = '--vllm-port' if job.model == 'vllm' and job.source is None else '--asr-port'
+            flag = '--vllm-port' if job.model == 'vllm' and not sources else '--asr-port'
             command.extend([flag, str(port)])
         elif self.runtime is not None:
             port = self.free_port()
@@ -223,12 +223,32 @@ class DesktopRuntime:
             self.post('status', text='模型已预加载，可以转写文件或听写')
             return
 
-        self.post('status', text='正在转写文件…' if job.source else '正在启动听写…')
+        if not sources:
+            self.post('status', text='正在启动听写…')
+            self.run_process(command, logs / 'transcriber.log')
+            return
+        self.transcribe_files(command, sources, logs)
+
+    def transcribe_files(self, command, sources, logs):
         with TemporaryDirectory(prefix='local-qwen-desktop-') as directory:
-            report = Path(directory) / 'report.json'
-            if job.source:
-                command.extend(['--out', report])
-            process = self.launch(command, subprocess.PIPE)
+            for index, source in enumerate(sources):
+                if self.cancel.is_set():
+                    break
+                self.post('file_started', index=index)
+                report = Path(directory) / f'{index}.json'
+                worker = [*command, '--out', report, '--', source]
+                try:
+                    self.run_process(worker, logs / f'transcriber-{index + 1}.log')
+                    if not self.cancel.is_set():
+                        result = json.loads(report.read_text(encoding='utf-8'))
+                        self.post('file_result', index=index, report=result)
+                except (OSError, ValueError, RuntimeError) as error:
+                    if not self.cancel.is_set():
+                        self.post('file_failed', index=index, text=str(error))
+
+    def run_process(self, command, log):
+        process = self.launch(command, subprocess.PIPE)
+        try:
             output = SimpleQueue()
 
             def read_output():
@@ -250,12 +270,10 @@ class DesktopRuntime:
                     break
                 self.cancel.wait(0.06)
             if self.cancel.is_set():
-                self.stop_process(process)
                 return
             if process.returncode:
-                log = logs / 'transcriber.log'
                 log.write_text('\n'.join(tail), encoding='utf-8')
                 raise RuntimeError(f'转写进程退出。日志在 {log}')
-            if job.source:
-                result = json.loads(report.read_text(encoding='utf-8'))
-                self.post('file_result', report=result)
+        finally:
+            self.stop_process(process)
+            self.children.remove(process)

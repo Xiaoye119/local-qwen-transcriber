@@ -2,6 +2,7 @@
 import argparse
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
@@ -9,6 +10,7 @@ import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 
 from .desktop_runtime import DesktopRuntime, Job
+from .transcript_zip import write_transcript_zip
 
 
 MODELS = {
@@ -74,6 +76,20 @@ def configure_theme(root):
               foreground=[('disabled', MUTED)])
     style.configure('TScrollbar', background=BORDER, troughcolor=FIELD, arrowcolor=MUTED,
                     bordercolor=FIELD, lightcolor=FIELD, darkcolor=FIELD, relief='flat')
+    style.configure('Treeview', background=FIELD, fieldbackground=FIELD, foreground=INK,
+                    bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, rowheight=25)
+    style.configure('Treeview.Heading', background=SURFACE, foreground=MUTED,
+                    bordercolor=BORDER, lightcolor=SURFACE, darkcolor=SURFACE)
+    style.map('Treeview', background=[('selected', ACCENT)], foreground=[('selected', BACKGROUND)])
+
+
+@dataclass
+class FileItem:
+    path: Path
+    state: str = '待处理'
+    raw: str = ''
+    result: str = ''
+    note: str = ''
 
 
 class DesktopApp:
@@ -86,11 +102,13 @@ class DesktopApp:
         self.failed = False
         self.raw = ''
         self.result = ''
+        self.files = []
+        self.batch_running = False
         self.models = {}
 
         root.title('本地语音转写')
-        root.geometry('920x610')
-        root.minsize(760, 600)
+        root.geometry('920x700')
+        root.minsize(800, 680)
         root.configure(background=BACKGROUND)
         root.protocol('WM_DELETE_WINDOW', self.close)
         configure_theme(root)
@@ -123,11 +141,11 @@ class DesktopApp:
         self.model = tk.StringVar(value=models[0])
         self.key = tk.StringVar(value='F8')
         self.file_model = tk.StringVar(value=next(iter(FILE_MODELS)))
-        self.path = tk.StringVar()
         self.correct = tk.BooleanVar(value=False)
         self.context = tk.StringVar()
         self.status = tk.StringVar(value='尚未启动')
         self.resident_status = tk.StringVar()
+        self.result_note = tk.StringVar()
         self.show_raw = tk.BooleanVar(value=False)
         self.hint = tk.StringVar()
 
@@ -144,17 +162,30 @@ class DesktopApp:
             row=3, column=0, columnspan=2, sticky='w', pady=(8, 0))
 
         self.file_tab.columnconfigure(0, weight=1)
-        ttk.Label(self.file_tab, text='音频或视频').grid(row=0, column=0, columnspan=2, sticky='w')
-        self.path_box = ttk.Entry(self.file_tab, textvariable=self.path)
-        self.path_box.grid(row=1, column=0, sticky='ew', padx=(0, 4), pady=(4, 12))
-        self.browse_button = ttk.Button(self.file_tab, text='选择…', command=self.browse)
-        self.browse_button.grid(row=1, column=1, pady=(4, 12))
-        ttk.Label(self.file_tab, text='识别模型').grid(row=2, column=0, columnspan=2, sticky='w')
+        ttk.Label(self.file_tab, text='识别模型').grid(row=0, column=0, columnspan=2, sticky='w')
         self.file_box = ttk.Combobox(self.file_tab, textvariable=self.file_model,
                                      values=tuple(FILE_MODELS), state='readonly')
-        self.file_box.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(4, 0))
+        self.file_box.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(4, 12))
+        file_actions = ttk.Frame(self.file_tab)
+        file_actions.grid(row=2, column=0, sticky='ew', pady=(0, 8))
+        self.browse_button = ttk.Button(file_actions, text='添加文件…', command=self.browse)
+        self.browse_button.pack(side='left')
+        self.clear_button = ttk.Button(file_actions, text='清空', command=self.clear_files, state='disabled')
+        self.clear_button.pack(side='right')
+        file_list_frame = ttk.Frame(self.file_tab)
+        file_list_frame.grid(row=3, column=0, sticky='ew')
+        self.file_list = ttk.Treeview(file_list_frame, columns=('state',), height=3, selectmode='browse')
+        self.file_list.heading('#0', text='音频 / 视频', anchor='w')
+        self.file_list.heading('state', text='状态')
+        self.file_list.column('#0', width=168, minwidth=80)
+        self.file_list.column('state', width=64, stretch=False, anchor='center')
+        file_scroll = ttk.Scrollbar(file_list_frame, command=self.file_list.yview)
+        file_scroll.pack(side='right', fill='y')
+        self.file_list.configure(yscrollcommand=file_scroll.set)
+        self.file_list.pack(side='left', fill='x', expand=True)
+        self.file_list.bind('<<TreeviewSelect>>', self.file_selected)
 
-        ttk.Separator(controls).pack(fill='x', pady=16)
+        ttk.Separator(controls).pack(fill='x', pady=10)
         options = ttk.Frame(controls)
         options.pack(fill='x')
         self.correction_box = ttk.Checkbutton(options, text='启用本地纠错',
@@ -171,6 +202,7 @@ class DesktopApp:
         ttk.Label(line, text='转写稿', style='Heading.TLabel').pack(side='left')
         self.badge = ttk.Label(line, textvariable=self.key, style='Key.TLabel')
         self.badge.pack(side='right')
+        ttk.Label(line, textvariable=self.result_note, style='Hint.TLabel').pack(side='right')
         output_frame = ttk.Frame(transcript)
         output_frame.pack(fill='both', expand=True)
         self.output = tk.Text(output_frame, height=5, wrap='word', background=FIELD, foreground=INK,
@@ -196,8 +228,9 @@ class DesktopApp:
         self.raw_button.pack(side='left')
         self.save_button = ttk.Button(line, text='保存 TXT', command=self.save, state='disabled')
         self.save_button.pack(side='right')
-        self.copy_button = ttk.Button(line, text='复制', command=self.copy, state='disabled')
+        self.copy_button = ttk.Button(line, text='复制', width=6, command=self.copy, state='disabled')
         self.copy_button.pack(side='right', padx=(0, 8))
+        self.zip_button = ttk.Button(line, text='打包下载 ZIP', command=self.save_zip, state='disabled')
 
         footer = ttk.Frame(controls)
         footer.pack(side='bottom', fill='x', pady=(16, 0))
@@ -237,25 +270,58 @@ class DesktopApp:
         self.start_button.configure(text='开始转写' if self.file_mode else '启动听写')
         if self.file_mode:
             self.badge.pack_forget()
+            if not self.zip_button.winfo_manager():
+                self.zip_button.pack(side='right', before=self.save_button, padx=(8, 0))
         else:
             self.badge.pack(side='right')
+            self.zip_button.pack_forget()
+        if event is not None:
+            self.show_raw.set(False)
         self.render_result()
 
     def update_context(self):
         self.context_box.configure(state='normal' if self.correct.get() and self.active is None else 'disabled')
 
     def browse(self):
-        path = filedialog.askopenfilename(title='选择音频或视频',
-                                          filetypes=[('音频和视频', '*.wav *.m4a *.mp3 *.flac *.mp4 *.mkv *.mov *.webm'),
-                                                     ('全部文件', '*.*')])
-        if path:
-            self.path.set(path)
+        paths = filedialog.askopenfilenames(title='选择音频或视频', parent=self.root,
+                                            filetypes=[('音频和视频', '*.wav *.m4a *.mp3 *.flac *.mp4 *.mkv *.mov *.webm'),
+                                                       ('全部文件', '*.*')])
+        known = {entry.path for entry in self.files}
+        for path in map(Path, paths):
+            if path not in known:
+                index = len(self.files)
+                item = FileItem(path)
+                self.files.append(item)
+                self.file_list.insert('', 'end', iid=str(index), text=path.name, values=(item.state,))
+                known.add(path)
+        if self.files:
+            self.clear_button.configure(state='normal')
+            if not self.file_list.selection():
+                self.file_list.selection_set('0')
+                self.render_result()
+
+    def clear_files(self):
+        self.file_list.delete(*self.file_list.get_children())
+        self.files.clear()
+        self.clear_button.configure(state='disabled')
+        self.status.set('请选择音频或视频')
+        self.render_result()
+
+    def selected_file(self):
+        selected = self.file_list.selection()
+        return self.files[int(selected[0])] if selected else None
+
+    def file_selected(self, event):
+        if self.file_mode:
+            self.show_raw.set(False)
+            self.render_result()
 
     def busy(self, active):
         for control in (self.model_box, self.key_box, self.file_box):
             control.configure(state='disabled' if active else 'readonly')
-        for control in (self.path_box, self.browse_button, self.correction_box, self.start_button):
+        for control in (self.browse_button, self.correction_box, self.start_button):
             control.configure(state='disabled' if active else 'normal')
+        self.clear_button.configure(state='disabled' if active or not self.files else 'normal')
         self.stop_button.configure(state='normal' if active else 'disabled')
         self.update_context()
         self.update_resident_buttons()
@@ -276,12 +342,19 @@ class DesktopApp:
     def start(self):
         if self.active is not None:
             return
-        source = Path(self.path.get()) if self.file_mode else None
-        if source is not None and not source.is_file():
+        if self.file_mode and not self.files:
             messagebox.showwarning('请选择文件', '请先选择要转写的音频或视频。', parent=self.root)
             return
+        sources = tuple(item.path for item in self.files) if self.file_mode else ()
+        self.batch_running = bool(sources)
+        if self.batch_running:
+            for index, source in enumerate(sources):
+                self.files[index] = FileItem(source)
+                self.file_list.set(str(index), 'state', '待处理')
+            self.show_raw.set(False)
+            self.render_result()
         job = Job(self.selected_model(), int(self.key.get()[1:]), self.correct.get(),
-                  self.context.get().strip(), source)
+                  self.context.get().strip(), sources=sources)
         self.run_job(job)
 
     def selected_model(self):
@@ -313,39 +386,103 @@ class DesktopApp:
             self.stop()
 
     def render_result(self):
-        value = self.raw if self.show_raw.get() else self.result
+        item = self.selected_file() if self.file_mode else None
+        raw, result = (item.raw, item.result) if item else (self.raw, self.result)
+        if self.file_mode and item is None:
+            raw = result = ''
+        can_show_raw = bool(raw and raw != result)
+        if not can_show_raw:
+            self.show_raw.set(False)
+        self.raw_button.configure(state='normal' if can_show_raw else 'disabled')
+        self.result_note.set(item.note if item and item.state == '已完成' else '')
+        value = raw if self.show_raw.get() else result
         self.output.configure(state='normal')
         self.output.delete('1.0', 'end')
         if value:
             self.output.insert('1.0', value)
         else:
-            hint = ('选择音频或视频，点击「开始转写」。' if self.file_mode
-                    else '启动听写后，切到要输入的窗口。\n按住快捷键说话，松手提交。')
+            if item:
+                hint = item.note or ('未识别到可转写的语音。' if item.state == '已完成' else item.state)
+            elif self.file_mode:
+                hint = '添加音频或视频，点击「开始转写」。'
+            else:
+                hint = '启动听写后，切到要输入的窗口。\n按住快捷键说话，松手提交。'
             self.output.insert('1.0', hint, 'placeholder')
         self.output.configure(state='disabled')
         for button in (self.copy_button, self.save_button):
             button.configure(state='normal' if value else 'disabled')
+        self.zip_button.configure(state='normal' if any(item.state == '已完成' for item in self.files)
+                                  else 'disabled')
 
     def set_result(self, text, raw=''):
         self.result, self.raw = text, raw
-        self.show_raw.set(False)
-        self.raw_button.configure(state='normal' if raw and raw != text else 'disabled')
-        self.render_result()
+        if not self.file_mode:
+            self.show_raw.set(False)
+            self.render_result()
 
     def copy(self):
         self.root.clipboard_clear()
-        self.root.clipboard_append(self.raw if self.show_raw.get() else self.result)
+        self.root.clipboard_append(self.output.get('1.0', 'end-1c'))
         self.status.set('已复制')
 
     def save(self):
+        item = self.selected_file() if self.file_mode else None
+        text = self.output.get('1.0', 'end-1c')
         path = filedialog.asksaveasfilename(title='保存转写结果', defaultextension='.txt',
+                                             initialfile=f'{item.path.stem}.txt' if item else '',
                                              filetypes=[('文本文件', '*.txt')])
         if path:
             try:
-                Path(path).write_text(self.raw if self.show_raw.get() else self.result, encoding='utf-8')
+                Path(path).write_text(text, encoding='utf-8')
                 self.status.set('已保存 TXT')
             except OSError as error:
                 messagebox.showerror('保存失败', str(error), parent=self.root)
+
+    def save_zip(self):
+        transcripts = [(item.path, item.result) for item in self.files if item.state == '已完成']
+        if not transcripts:
+            return
+        path = filedialog.asksaveasfilename(title='打包下载转写结果', defaultextension='.zip',
+                                             initialfile='转写结果.zip', filetypes=[('ZIP 压缩包', '*.zip')],
+                                             parent=self.root)
+        if path:
+            try:
+                write_transcript_zip(Path(path), transcripts)
+                self.status.set(f'已打包 {len(transcripts)} 份转写稿')
+            except OSError as error:
+                messagebox.showerror('打包失败', str(error), parent=self.root)
+
+    def update_file(self, message):
+        index = message['index']
+        item = self.files[index]
+        event = message['event']
+        if event == 'file_started':
+            item.state = '转写中'
+            self.status.set(f'正在转写 {index + 1}/{len(self.files)}')
+        elif event == 'file_failed':
+            item.state, item.note = '失败', message['text']
+        else:
+            report = message['report']
+            correction = report.get('correction', {})
+            item.raw = report['raw_text']
+            item.result = correction.get('text', item.raw)
+            item.note = '部分纠错建议已跳过' if correction.get('rejected') else ''
+            item.state = '已完成'
+            self.zip_button.configure(state='normal')
+        self.file_list.set(str(index), 'state', item.state)
+        if self.file_mode and self.selected_file() is item:
+            self.render_result()
+
+    def finish_batch(self, cancelled):
+        for index, item in enumerate(self.files):
+            if item.state in ('待处理', '转写中'):
+                item.state = '已停止' if cancelled else '未处理'
+                self.file_list.set(str(index), 'state', item.state)
+        completed = sum(item.state == '已完成' for item in self.files)
+        failed = sum(item.state == '失败' for item in self.files)
+        if not self.failed:
+            self.status.set(f'{"已停止" if cancelled else "处理结束"} · 完成 {completed}/{len(self.files)} · 失败 {failed}')
+        self.batch_running = False
 
     def poll(self):
         while True:
@@ -366,12 +503,8 @@ class DesktopApp:
             elif event == 'result':
                 self.set_result(message['text'])
                 self.status.set('已输入到目标窗口' if message['inserted'] else '已识别 · 结果可复制')
-            elif event == 'file_result':
-                report = message['report']
-                raw = report['raw_text']
-                correction = report.get('correction', {})
-                self.set_result(correction.get('text', raw), raw)
-                self.status.set('转写完成 · 部分纠错建议已跳过' if correction.get('rejected') else '转写完成')
+            elif event in ('file_started', 'file_result', 'file_failed'):
+                self.update_file(message)
             elif event == 'failed':
                 self.failed = True
                 self.status.set('启动或转写失败')
@@ -382,13 +515,15 @@ class DesktopApp:
                 if self.closing:
                     self.root.destroy()
                     return
-                self.busy(False)
-                self.update_resident(message['models'])
-                self.mode_changed()
-                if message['cancelled']:
+                if self.batch_running:
+                    self.finish_batch(message['cancelled'])
+                elif message['cancelled']:
                     self.status.set('已停止 · 模型留在后台' if self.models else '已停止')
                 elif not self.failed and self.status.get().startswith('正在'):
                     self.status.set('已结束')
+                self.busy(False)
+                self.update_resident(message['models'])
+                self.mode_changed()
         self.root.after(80, self.poll)
 
 
