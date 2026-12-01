@@ -46,6 +46,7 @@ def main():
     commands['dictate'].add_argument('--key', type=int, choices=range(6, 13), default=8)
     commands['dictate'].add_argument('--batch', action='store_true', help='Recognize only after releasing the hotkey')
     commands['dictate'].add_argument('--vllm-port', type=int, help='Use a local Qwen3-ASR realtime vLLM service')
+    commands['dictate'].add_argument('--json-events', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
     if args.command in ('file', 'correct'):
@@ -119,6 +120,9 @@ def main():
     else:
         from .dictation import run
 
+        def emit(event, **details):
+            print(json.dumps({'event': event, **details}, ensure_ascii=False), flush=True)
+
         streaming = args.model == 'whisper-turbo' and not args.batch
         if streaming:
             print('Preparing Whisper preview...', file=sys.stderr, flush=True)
@@ -129,11 +133,15 @@ def main():
                 return text
             result = correct(text, args.context, args.correction_port)
             if result['rejected']:
-                print('Some correction proposals were rejected or unavailable.', file=sys.stderr)
+                if args.json_events:
+                    emit('warning', text='部分纠错建议未应用，保留了对应原文。')
+                else:
+                    print('Some correction proposals were rejected or unavailable.', file=sys.stderr)
             return result['text']
 
         try:
-            run(engine, args.key, correct_text, stream=streaming or vllm_realtime, vllm_realtime=vllm_realtime)
+            run(engine, args.key, correct_text, stream=streaming or vllm_realtime,
+                vllm_realtime=vllm_realtime, emit=emit if args.json_events else None)
         except KeyboardInterrupt:
             pass
 

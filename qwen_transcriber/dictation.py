@@ -65,7 +65,7 @@ def record(engine, pressed, preview, stream):
     return np.concatenate(frames) if frames else np.empty(0, dtype=np.float32)
 
 
-def run(engine, key, correct_text, *, stream=False, vllm_realtime=False):
+def run(engine, key, correct_text, *, stream=False, vllm_realtime=False, emit=None):
     from pynput.keyboard import Controller
 
     user32 = ctypes.windll.user32
@@ -85,7 +85,10 @@ def run(engine, key, correct_text, *, stream=False, vllm_realtime=False):
             except (TclError, OSError) as error:
                 print(f'Preview window unavailable, using terminal: {error}', flush=True)
     behavior = 'preview while held, release to insert' if stream else 'release to transcribe'
-    print(f'Hold F{key} to record, {behavior}. Ctrl+C exits.', flush=True)
+    if emit:
+        emit('ready', key=key)
+    else:
+        print(f'Hold F{key} to record, {behavior}. Ctrl+C exits.', flush=True)
 
     def pressed():
         return bool(user32.GetAsyncKeyState(vk) & 0x8000)
@@ -97,7 +100,10 @@ def run(engine, key, correct_text, *, stream=False, vllm_realtime=False):
                     preview.pump()
                 time.sleep(0.015)
             target = user32.GetForegroundWindow()
-            print('Recording...', flush=True)
+            if emit:
+                emit('recording')
+            else:
+                print('Recording...', flush=True)
             try:
                 if preview:
                     preview.show('正在听写…')
@@ -110,13 +116,22 @@ def run(engine, key, correct_text, *, stream=False, vllm_realtime=False):
                 if text:
                     text = correct_text(text)
                 if text:
-                    if target and user32.GetForegroundWindow() == target and not pressed():
+                    inserted = bool(target and user32.GetForegroundWindow() == target and not pressed())
+                    if inserted:
                         keyboard.type(text.replace('\r', ' ').replace('\n', ' '))
-                    else:
+                    if emit:
+                        emit('result', text=text, inserted=inserted)
+                    elif not inserted:
                         print('Foreground changed or hotkey is held. Transcript:', flush=True)
-                    print(text, flush=True)
+                    if not emit:
+                        print(text, flush=True)
+                elif emit:
+                    emit('ready', key=key)
             except (ValueError, RuntimeError, OSError) as error:
-                print(f'Dictation failed: {error}', flush=True)
+                if emit:
+                    emit('error', text=str(error))
+                else:
+                    print(f'Dictation failed: {error}', flush=True)
             while pressed():
                 time.sleep(0.015)
     finally:
