@@ -517,9 +517,12 @@ class DesktopApp:
             item.state = '已完成'
             if item.metadata:
                 try:
-                    item.metadata = save_transcript(item.metadata, item.result)
+                    item.metadata = save_transcript(item.metadata, item.result, report)
                 except (OSError, ValueError) as error:
-                    item.note = f'TXT 自动保存失败，可单独保存或打包导出。{error}'
+                    # A ZIP of this run must not attach audit files from a prior run.
+                    item.metadata = {field: value for field, value in item.metadata.items()
+                                     if field not in ('raw_transcript_path', 'report_path')}
+                    item.note = f'转写稿与原始记录自动保存失败，可单独保存或打包导出转写稿。{error}'
             self.zip_button.configure(state='normal')
         self.file_list.set(str(index), 'state', item.state)
         if self.file_mode and self.selected_file() is item:
