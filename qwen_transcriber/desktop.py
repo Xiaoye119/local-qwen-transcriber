@@ -407,9 +407,9 @@ class DesktopApp:
             self.status.set('正在停止…')
 
     def close(self):
-        if (self.download_window is not None and self.download_window.window.winfo_exists()
-                and self.download_window.running):
-            self.download_window.close()
+        if self.download_window is not None and self.download_window.window.winfo_exists():
+            if not self.download_window.closing:
+                self.download_window.close()
             self.root.after(100, self.close)
             return
         if self.active is None:

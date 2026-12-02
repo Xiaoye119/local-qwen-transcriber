@@ -19,6 +19,7 @@ class DownloadWindow:
         self.window.configure(background='#0D0D0D')
         self.window.protocol('WM_DELETE_WINDOW', self.close)
         self.on_import = on_import
+        self.favorites_window = None
         self.events = SimpleQueue()
         self.cancel = Event()
         self.running = False
@@ -30,7 +31,11 @@ class DownloadWindow:
         self.detail = tk.StringVar()
         body = ttk.Frame(self.window, padding=20)
         body.pack(fill='both', expand=True)
-        ttk.Label(body, text='抖音链接', style='Heading.TLabel').pack(anchor='w')
+        source = ttk.Frame(body)
+        source.pack(fill='x')
+        ttk.Label(source, text='抖音链接', style='Heading.TLabel').pack(side='left')
+        self.favorites_button = ttk.Button(source, text='从收藏夹导入…', command=self.open_favorites)
+        self.favorites_button.pack(side='right')
         self.links = tk.Text(body, height=5, wrap='word', background='#181818', foreground='white',
                              insertbackground='white', relief='flat', padx=10, pady=8)
         self.links.pack(fill='x', pady=(8, 12))
@@ -71,6 +76,28 @@ class DownloadWindow:
         self.zip_button = ttk.Button(actions, text='打包音频和元数据', command=self.save_zip, state='disabled')
         self.zip_button.pack(side='right', padx=8)
         self.window.after(80, self.poll)
+
+    def open_favorites(self):
+        if self.running or self.closing:
+            return
+        if self.favorites_window is not None and self.favorites_window.window.winfo_exists():
+            self.favorites_window.window.lift()
+            return
+        from .favorites_window import FavoritesWindow
+
+        self.favorites_window = FavoritesWindow(self.window, self.import_favorites)
+
+    def import_favorites(self, videos):
+        if self.running or self.closing:
+            self.status.set('当前下载结束后即可导入收藏夹链接。')
+            return False
+        existing = parse_links(self.links.get('1.0', 'end-1c'))
+        merged = parse_links('\n'.join([*existing, *(video['source_url'] for video in videos)]))
+        added = len(merged) - len(existing)
+        self.links.delete('1.0', 'end')
+        self.links.insert('1.0', '\n'.join(merged))
+        self.status.set(f'已导入 {added} 条新链接，共 {len(merged)} 条；点击「下载音频」继续。')
+        return True
 
     def choose_folder(self):
         folder = filedialog.askdirectory(parent=self.window, title='选择音频保存目录')
@@ -122,7 +149,7 @@ class DownloadWindow:
 
     def set_controls(self):
         state = 'disabled' if self.running else 'normal'
-        for widget in (self.start_button, self.folder_button, self.folder_entry, self.links):
+        for widget in (self.start_button, self.folder_button, self.folder_entry, self.links, self.favorites_button):
             widget.configure(state=state)
         self.stop_button.configure(state='normal' if self.running else 'disabled')
         available = 'normal' if self.records and not self.running else 'disabled'
@@ -135,7 +162,7 @@ class DownloadWindow:
 
     def import_files(self):
         if self.on_import(self.records):
-            self.window.destroy()
+            self.close()
 
     def save_zip(self):
         destination = filedialog.asksaveasfilename(parent=self.window, title='打包音频和元数据',
@@ -149,8 +176,13 @@ class DownloadWindow:
 
     def close(self):
         if self.running:
-            self.closing = True
             self.cancel.set()
+        self.closing = True
+        if self.favorites_window is not None and self.favorites_window.window.winfo_exists():
+            self.favorites_window.close()
+            self.window.after(100, self.close)
+            return
+        if self.running:
             self.status.set('正在停止下载…')
         else:
             self.window.destroy()
@@ -178,7 +210,7 @@ class DownloadWindow:
                     if self.table.set(row, 'status') == '待下载':
                         self.table.set(row, 'status', '已停止')
                 if self.closing:
-                    self.window.destroy()
+                    self.close()
                     return
                 self.status.set(f'下载结束 · 成功 {len(self.records)}/{len(self.table.get_children())}，元数据已保存到音频目录')
                 self.set_controls()
