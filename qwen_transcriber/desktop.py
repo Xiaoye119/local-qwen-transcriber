@@ -5,12 +5,14 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, SimpleQueue
+from tempfile import TemporaryDirectory
 from threading import Thread
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 
 from .desktop_runtime import DesktopRuntime, Job
 from .transcript_zip import write_transcript_zip
+from .media_library import load_audio_metadata, save_transcript, write_media_bundle
 
 
 MODELS = {
@@ -90,6 +92,7 @@ class FileItem:
     raw: str = ''
     result: str = ''
     note: str = ''
+    metadata: dict | None = None
 
 
 class DesktopApp:
@@ -105,6 +108,7 @@ class DesktopApp:
         self.files = []
         self.batch_running = False
         self.models = {}
+        self.download_window = None
 
         root.title('本地语音转写')
         root.geometry('920x700')
@@ -172,6 +176,8 @@ class DesktopApp:
         self.browse_button.pack(side='left')
         self.clear_button = ttk.Button(file_actions, text='清空', command=self.clear_files, state='disabled')
         self.clear_button.pack(side='right')
+        self.douyin_button = ttk.Button(self.file_tab, text='批量下载抖音音频…', command=self.open_downloads)
+        self.douyin_button.grid(row=4, column=0, sticky='ew', pady=(8, 0))
         file_list_frame = ttk.Frame(self.file_tab)
         file_list_frame.grid(row=3, column=0, sticky='ew')
         self.file_list = ttk.Treeview(file_list_frame, columns=('state',), height=3, selectmode='browse')
@@ -185,17 +191,15 @@ class DesktopApp:
         self.file_list.pack(side='left', fill='x', expand=True)
         self.file_list.bind('<<TreeviewSelect>>', self.file_selected)
 
-        ttk.Separator(controls).pack(fill='x', pady=10)
+        ttk.Separator(controls).pack(fill='x', pady=6)
         options = ttk.Frame(controls)
         options.pack(fill='x')
         self.correction_box = ttk.Checkbutton(options, text='启用本地纠错',
                                               variable=self.correct, command=self.update_context)
         self.correction_box.pack(anchor='w')
-        ttk.Label(options, text='场景和术语', style='Hint.TLabel').pack(anchor='w', pady=(12, 4))
+        ttk.Label(options, text='场景和术语', style='Hint.TLabel').pack(anchor='w', pady=(6, 4))
         self.context_box = ttk.Entry(options, textvariable=self.context, width=26)
         self.context_box.pack(fill='x')
-        ttk.Label(options, text='例如「机器人研发，具身智能」', style='Hint.TLabel', wraplength=250).pack(
-            anchor='w', pady=(6, 0))
 
         line = ttk.Frame(transcript)
         line.pack(fill='x', pady=(0, 12))
@@ -286,11 +290,18 @@ class DesktopApp:
         paths = filedialog.askopenfilenames(title='选择音频或视频', parent=self.root,
                                             filetypes=[('音频和视频', '*.wav *.m4a *.mp3 *.flac *.mp4 *.mkv *.mov *.webm'),
                                                        ('全部文件', '*.*')])
+        self.add_files(paths)
+
+    def add_files(self, paths):
         known = {entry.path for entry in self.files}
         for path in map(Path, paths):
             if path not in known:
                 index = len(self.files)
                 item = FileItem(path)
+                try:
+                    item.metadata = load_audio_metadata(path)
+                except (OSError, ValueError) as error:
+                    messagebox.showwarning('元数据读取失败', f'{path.name}\n{error}', parent=self.root)
                 self.files.append(item)
                 self.file_list.insert('', 'end', iid=str(index), text=path.name, values=(item.state,))
                 known.add(path)
@@ -299,6 +310,23 @@ class DesktopApp:
             if not self.file_list.selection():
                 self.file_list.selection_set('0')
                 self.render_result()
+
+    def open_downloads(self):
+        if self.download_window is not None and self.download_window.window.winfo_exists():
+            self.download_window.window.lift()
+            return
+        from .download_window import DownloadWindow
+
+        self.download_window = DownloadWindow(self.root, self.import_downloads)
+
+    def import_downloads(self, records):
+        if self.active is not None:
+            messagebox.showinfo('正在转写', '当前任务结束后即可加入下载的音频。', parent=self.root)
+            return False
+        self.add_files([record['audio_path'] for record in records])
+        self.tabs.select(self.file_tab)
+        self.status.set(f'已加入 {len(records)} 段下载的音频，点击「开始转写」')
+        return True
 
     def clear_files(self):
         self.file_list.delete(*self.file_list.get_children())
@@ -319,7 +347,7 @@ class DesktopApp:
     def busy(self, active):
         for control in (self.model_box, self.key_box, self.file_box):
             control.configure(state='disabled' if active else 'readonly')
-        for control in (self.browse_button, self.correction_box, self.start_button):
+        for control in (self.browse_button, self.correction_box, self.start_button, self.douyin_button):
             control.configure(state='disabled' if active else 'normal')
         self.clear_button.configure(state='disabled' if active or not self.files else 'normal')
         self.stop_button.configure(state='normal' if active else 'disabled')
@@ -349,7 +377,7 @@ class DesktopApp:
         self.batch_running = bool(sources)
         if self.batch_running:
             for index, source in enumerate(sources):
-                self.files[index] = FileItem(source)
+                self.files[index] = FileItem(source, metadata=self.files[index].metadata)
                 self.file_list.set(str(index), 'state', '待处理')
             self.show_raw.set(False)
             self.render_result()
@@ -379,6 +407,11 @@ class DesktopApp:
             self.status.set('正在停止…')
 
     def close(self):
+        if (self.download_window is not None and self.download_window.window.winfo_exists()
+                and self.download_window.running):
+            self.download_window.close()
+            self.root.after(100, self.close)
+            return
         if self.active is None:
             self.root.destroy()
         else:
@@ -447,9 +480,23 @@ class DesktopApp:
                                              parent=self.root)
         if path:
             try:
-                write_transcript_zip(Path(path), transcripts)
+                completed = [item for item in self.files if item.state == '已完成']
+                if any(item.metadata for item in completed):
+                    with TemporaryDirectory(prefix='transcript-export-') as directory:
+                        records = []
+                        for index, item in enumerate(completed):
+                            text = Path(directory) / f'{index}.txt'
+                            text.write_bytes(item.result.encode('utf-8'))
+                            record = dict(item.metadata or {'title': item.path.stem,
+                                          'audio_path': str(item.path.resolve()), 'source_url': '',
+                                          'duration_seconds': ''})
+                            record['transcript_path'] = str(text)
+                            records.append(record)
+                        write_media_bundle(Path(path), records)
+                else:
+                    write_transcript_zip(Path(path), transcripts)
                 self.status.set(f'已打包 {len(transcripts)} 份转写稿')
-            except OSError as error:
+            except (OSError, ValueError) as error:
                 messagebox.showerror('打包失败', str(error), parent=self.root)
 
     def update_file(self, message):
@@ -468,6 +515,11 @@ class DesktopApp:
             item.result = correction.get('text', item.raw)
             item.note = '部分纠错建议已跳过' if correction.get('rejected') else ''
             item.state = '已完成'
+            if item.metadata:
+                try:
+                    item.metadata = save_transcript(item.metadata, item.result)
+                except (OSError, ValueError) as error:
+                    item.note = f'TXT 自动保存失败，可单独保存或打包导出。{error}'
             self.zip_button.configure(state='normal')
         self.file_list.set(str(index), 'state', item.state)
         if self.file_mode and self.selected_file() is item:
